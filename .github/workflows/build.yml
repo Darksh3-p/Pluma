@@ -1,1 +1,103 @@
 
+name: Build Pluma APK
+
+on:
+  push:
+    branches: [main]
+    paths: ["*.zip", ".github/workflows/build.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Find and unzip source
+        id: src
+        run: |
+          ZIP=$(ls -1 *.zip 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$ZIP" ]; then echo "No .zip found in repo root"; exit 1; fi
+          echo "Using $ZIP"
+          rm -rf _src && mkdir _src
+          unzip -q "$ZIP" -d _src
+          GRADLE_FILE=$(find _src -path '*/android/settings.gradle.kts' | head -n 1)
+          if [ -z "$GRADLE_FILE" ]; then echo "android/settings.gradle.kts not found in zip"; exit 1; fi
+          ROOT=$(cd "$(dirname "$GRADLE_FILE")/.." && pwd)
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "Project root: $ROOT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ steps.src.outputs.root }}/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('_src/**/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Android SDK and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+          echo "NDK: $ANDROID_NDK_HOME"
+
+      - name: Rust tests (core, then bridge)
+        working-directory: ${{ steps.src.outputs.root }}
+        run: |
+          cargo test -p pluma-core
+          cargo test -p pluma-bridge
+
+      - name: Build debug APK
+        working-directory: ${{ steps.src.outputs.root }}/android
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          APK=$(find "${{ steps.src.outputs.root }}/android/app/build/outputs/apk/debug" -name '*.apk' | head -n 1)
+          cp "$APK" out/pluma-debug.apk
+          ls -la out
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pluma-debug-apk
+          path: out/pluma-debug.apk
+          if-no-files-found: error
+
+      - name: Upload build reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: |
+            ${{ steps.src.outputs.root }}/android/app/build/reports
+            ${{ steps.src.outputs.root }}/android/build/reports
+          if-no-files-found: ignore
